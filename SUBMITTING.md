@@ -51,6 +51,15 @@ behalf without asking, mines cryptocurrency, shows ads, or tries to get around A
 - Zip the `.vrm` and attach it (GitHub attachments are limited to 25 MB; for bigger files, give a download link).
 - A picture helps: a PNG or JPEG, ideally 16:9, at most 2 MB.
 
+## Animations
+
+A **.vrma** file (VRM animation), at most 10 MB and 2 minutes, for any character. In Alfie (0.34 or later): **Marketplace →
+Upload → An animation**, or **Settings → Animations → Share**. Alfie checks it and shows it on your character; use that
+view to take its picture.
+
+Only submit animations you made, or whose terms let you pass the **file** on (many may be used but not shared), and say
+what people may do with it. Nothing taken from a game, film or app you don't have the rights to.
+
 ## Voices and personalities
 
 Made in Alfie 0.26 or later, in the **Characters** window:

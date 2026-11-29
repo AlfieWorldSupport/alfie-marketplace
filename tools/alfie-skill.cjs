@@ -5740,6 +5740,410 @@ function folderBytes(dir) {
 	}
 	return total;
 }
+// src/shared/vrma.ts
+/**
+* Reading VRM animations (.vrma: a binary glTF with the VRMC_vrm_animation extension). Plain data in, plain data out,
+* so main (checking an import or a Marketplace file), the character and the 3D preview all read it the same way.
+* Only movement is read: meshes, textures, scripts or links in the file are never looked at.
+*
+* Rotations come out in the VRM 1.0 *normalized* convention Alfie's rigs use (every bone's rest rotation is identity,
+* facing +Z), as the VRM specification describes: parentRestWorld · q · inverse(boneRestWorld).
+*/
+var MAX_VRMA_BYTES = 10485760;
+var MAX_KEYS = 3e4;
+/** Every VRM humanoid bone an animation may move. */
+var VRM_BONES = [
+	"hips",
+	"spine",
+	"chest",
+	"upperChest",
+	"neck",
+	"head",
+	...["left", "right"].flatMap((s) => [
+		`${s}UpperLeg`,
+		`${s}LowerLeg`,
+		`${s}Foot`,
+		`${s}Toes`,
+		`${s}Shoulder`,
+		`${s}UpperArm`,
+		`${s}LowerArm`,
+		`${s}Hand`,
+		`${s}ThumbMetacarpal`,
+		`${s}ThumbProximal`,
+		`${s}ThumbDistal`,
+		...[
+			"Index",
+			"Middle",
+			"Ring",
+			"Little"
+		].flatMap((f) => [
+			`${s}${f}Proximal`,
+			`${s}${f}Intermediate`,
+			`${s}${f}Distal`
+		])
+	])
+];
+var BONES = new Set(VRM_BONES);
+/** Expressions Alfie's rigs understand. */
+var EXPRESSIONS = /* @__PURE__ */ new Set([
+	"happy",
+	"angry",
+	"sad",
+	"relaxed",
+	"surprised",
+	"aa",
+	"ih",
+	"ou",
+	"ee",
+	"oh",
+	"blink"
+]);
+var mul = (a, b) => [
+	a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1],
+	a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0],
+	a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3],
+	a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2]
+];
+var inv = (q) => [
+	-q[0],
+	-q[1],
+	-q[2],
+	q[3]
+];
+var norm = (q) => {
+	const l = Math.hypot(...q) || 1;
+	return [
+		q[0] / l,
+		q[1] / l,
+		q[2] / l,
+		q[3] / l
+	];
+};
+var rotate = (q, v) => {
+	const r = mul(mul(q, [
+		v[0],
+		v[1],
+		v[2],
+		0
+	]), inv(q));
+	return [
+		r[0],
+		r[1],
+		r[2]
+	];
+};
+/** Read a .vrma file. Throws with a plain-words reason. */
+function parseVrma(bytes) {
+	if (bytes.length > 10485760) throw new Error(`That animation is larger than ${MAX_VRMA_BYTES / 1024 / 1024} MB.`);
+	const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+	if (bytes.length < 20 || view.getUint32(0, true) !== 1179937895) throw new Error("That isn’t a VRM animation (.vrma) file.");
+	let json = null;
+	let bin = null;
+	for (let at = 12; at + 8 <= bytes.length;) {
+		const len = view.getUint32(at, true);
+		const type = view.getUint32(at + 4, true);
+		const start = at + 8;
+		if (start + len > bytes.length) throw new Error("That animation file is cut short.");
+		const chunk = bytes.subarray(start, start + len);
+		if (type === 1313821514 && !json) try {
+			json = JSON.parse(new TextDecoder().decode(chunk));
+		} catch {
+			throw new Error("That animation file is damaged.");
+		}
+		else if (type === 5130562 && !bin) bin = chunk;
+		at = start + len;
+	}
+	const ext = json?.extensions?.VRMC_vrm_animation;
+	if (!json || !ext) throw new Error("That file isn’t a VRM animation (it may be a character or a plain 3D file).");
+	const nodes = json.nodes ?? [];
+	if (nodes.length > 5e3) throw new Error("That animation has too many parts.");
+	const g = json;
+	const accessor = (i, size) => {
+		const a = g.accessors?.[i];
+		const bv = a?.bufferView !== void 0 ? g.bufferViews?.[a.bufferView] : void 0;
+		if (!a || !bv || !bin || bv.buffer !== 0 || g.buffers?.[0]?.uri || a.sparse) throw new Error("That animation stores its data in a way Alfie can’t read.");
+		const comps = {
+			SCALAR: 1,
+			VEC2: 2,
+			VEC3: 3,
+			VEC4: 4
+		}[a.type];
+		const width = {
+			5126: 4,
+			5123: 2,
+			5122: 2,
+			5121: 1,
+			5120: 1
+		}[a.componentType];
+		if (comps !== size || !width || !Number.isInteger(a.count) || a.count < 1 || a.count > MAX_KEYS * 3) throw new Error("That animation stores its data in a way Alfie can’t read.");
+		const stride = bv.byteStride || comps * width;
+		const base = (bv.byteOffset ?? 0) + (a.byteOffset ?? 0);
+		if (base < 0 || stride < comps * width || base + stride * (a.count - 1) + comps * width > Math.min(bin.length, (bv.byteOffset ?? 0) + bv.byteLength)) throw new Error("That animation file is damaged.");
+		const dv = new DataView(bin.buffer, bin.byteOffset, bin.byteLength);
+		const out = new Float32Array(a.count * comps);
+		for (let k = 0; k < a.count; k++) for (let c = 0; c < comps; c++) {
+			const at = base + k * stride + c * width;
+			let v;
+			switch (a.componentType) {
+				case 5126:
+					v = dv.getFloat32(at, true);
+					break;
+				case 5123:
+					v = dv.getUint16(at, true) / 65535;
+					break;
+				case 5122:
+					v = Math.max(dv.getInt16(at, true) / 32767, -1);
+					break;
+				case 5121:
+					v = dv.getUint8(at) / 255;
+					break;
+				default: v = Math.max(dv.getInt8(at) / 127, -1);
+			}
+			if (!Number.isFinite(v)) throw new Error("That animation file is damaged.");
+			out[k * comps + c] = v;
+		}
+		return {
+			data: out,
+			count: a.count
+		};
+	};
+	const parent = /* @__PURE__ */ new Map();
+	for (const [i, n] of nodes.entries()) for (const c of n.children ?? []) if (nodes[c] && c !== i && !parent.has(c)) parent.set(c, i);
+	const rest = /* @__PURE__ */ new Map();
+	const world = (i, depth = 0) => {
+		const have = rest.get(i);
+		if (have) return have;
+		if (depth > 200) throw new Error("That animation file is damaged.");
+		const n = nodes[i];
+		const t = local(n);
+		const up = parent.get(i);
+		let out = t;
+		if (up !== void 0) {
+			const w = world(up, depth + 1);
+			const moved = rotate(w.q, [
+				t.p[0] * w.s[0],
+				t.p[1] * w.s[1],
+				t.p[2] * w.s[2]
+			]);
+			out = {
+				q: norm(mul(w.q, t.q)),
+				p: [
+					w.p[0] + moved[0],
+					w.p[1] + moved[1],
+					w.p[2] + moved[2]
+				],
+				s: [
+					w.s[0] * t.s[0],
+					w.s[1] * t.s[1],
+					w.s[2] * t.s[2]
+				]
+			};
+		}
+		rest.set(i, out);
+		return out;
+	};
+	const boneAt = /* @__PURE__ */ new Map();
+	for (const [name, b] of Object.entries(ext.humanoid?.humanBones ?? {})) if (BONES.has(name) && b && typeof b.node === "number" && nodes[b.node]) boneAt.set(b.node, name);
+	const hipsNode = [...boneAt].find(([, n]) => n === "hips")?.[0];
+	if (hipsNode === void 0) throw new Error("That animation isn’t made for a person (it has no hips).");
+	const exprAt = /* @__PURE__ */ new Map();
+	for (const [name, e] of Object.entries(ext.expressions?.preset ?? {})) if (EXPRESSIONS.has(name) && e && typeof e.node === "number") exprAt.set(e.node, name);
+	const clip = {
+		seconds: 0,
+		rotations: /* @__PURE__ */ new Map(),
+		hips: null,
+		hipsRest: Math.max(.05, world(hipsNode).p[1]),
+		expressions: /* @__PURE__ */ new Map()
+	};
+	const anim = g.animations?.[0];
+	for (const ch of anim?.channels ?? []) {
+		const node = ch.target?.node;
+		const sampler = anim?.samplers?.[ch.sampler];
+		if (node === void 0 || !sampler) continue;
+		const bone = boneAt.get(node);
+		const expr = exprAt.get(node);
+		const path = ch.target.path;
+		if (!(bone && path === "rotation" || bone === "hips" && path === "translation" || expr && path === "translation")) continue;
+		const size = path === "rotation" ? 4 : 3;
+		const times = accessor(sampler.input, 1).data;
+		if (times.length > MAX_KEYS) throw new Error("That animation has too many frames.");
+		for (let i = 0; i < times.length; i++) if (times[i] < 0 || i && times[i] < times[i - 1]) throw new Error("That animation file is damaged.");
+		let values = accessor(sampler.output, size).data;
+		if (sampler.interpolation === "CUBICSPLINE" && values.length === times.length * size * 3) {
+			const v = new Float32Array(times.length * size);
+			for (let k = 0; k < times.length; k++) v.set(values.subarray((k * 3 + 1) * size, (k * 3 + 2) * size), k * size);
+			values = v;
+		}
+		if (values.length < times.length * size) throw new Error("That animation file is damaged.");
+		const step = sampler.interpolation === "STEP";
+		clip.seconds = Math.max(clip.seconds, times[times.length - 1]);
+		if (path === "rotation") {
+			const up = parent.get(node);
+			const before = up !== void 0 ? world(up).q : [
+				0,
+				0,
+				0,
+				1
+			];
+			const after = inv(world(node).q);
+			const out = new Float32Array(times.length * 4);
+			for (let k = 0; k < times.length; k++) {
+				const q = [
+					values[k * 4],
+					values[k * 4 + 1],
+					values[k * 4 + 2],
+					values[k * 4 + 3]
+				];
+				out.set(norm(mul(mul(before, norm(q)), after)), k * 4);
+			}
+			clip.rotations.set(bone, {
+				times,
+				values: out,
+				step
+			});
+		} else if (bone) {
+			const up = parent.get(node);
+			const w = up !== void 0 ? world(up) : null;
+			const out = new Float32Array(times.length * 3);
+			for (let k = 0; k < times.length; k++) {
+				let v = [
+					values[k * 3],
+					values[k * 3 + 1],
+					values[k * 3 + 2]
+				];
+				if (w) {
+					const r = rotate(w.q, [
+						v[0] * w.s[0],
+						v[1] * w.s[1],
+						v[2] * w.s[2]
+					]);
+					v = [
+						w.p[0] + r[0],
+						w.p[1] + r[1],
+						w.p[2] + r[2]
+					];
+				}
+				out.set(v, k * 3);
+			}
+			clip.hips = {
+				times,
+				values: out,
+				step
+			};
+		} else {
+			const out = new Float32Array(times.length);
+			for (let k = 0; k < times.length; k++) out[k] = Math.min(1, Math.max(0, values[k * 3]));
+			clip.expressions.set(expr, {
+				times,
+				values: out,
+				step
+			});
+		}
+	}
+	if (!clip.rotations.size) throw new Error("That animation doesn’t move anything.");
+	if (clip.seconds > 120) throw new Error(`That animation is longer than 2 minutes.`);
+	if (clip.seconds < .05) clip.seconds = 1;
+	return clip;
+}
+function local(n) {
+	if (n.matrix && n.matrix.length === 16) {
+		const m = n.matrix;
+		const s = [
+			Math.hypot(m[0], m[1], m[2]) || 1,
+			Math.hypot(m[4], m[5], m[6]) || 1,
+			Math.hypot(m[8], m[9], m[10]) || 1
+		];
+		const r = [
+			m[0] / s[0],
+			m[1] / s[0],
+			m[2] / s[0],
+			m[4] / s[1],
+			m[5] / s[1],
+			m[6] / s[1],
+			m[8] / s[2],
+			m[9] / s[2],
+			m[10] / s[2]
+		];
+		const tr = r[0] + r[4] + r[8];
+		let q;
+		if (tr > 0) {
+			const k = Math.sqrt(tr + 1) * 2;
+			q = [
+				(r[5] - r[7]) / k,
+				(r[6] - r[2]) / k,
+				(r[1] - r[3]) / k,
+				k / 4
+			];
+		} else if (r[0] > r[4] && r[0] > r[8]) {
+			const k = Math.sqrt(1 + r[0] - r[4] - r[8]) * 2;
+			q = [
+				k / 4,
+				(r[3] + r[1]) / k,
+				(r[6] + r[2]) / k,
+				(r[5] - r[7]) / k
+			];
+		} else if (r[4] > r[8]) {
+			const k = Math.sqrt(1 + r[4] - r[0] - r[8]) * 2;
+			q = [
+				(r[3] + r[1]) / k,
+				k / 4,
+				(r[7] + r[5]) / k,
+				(r[6] - r[2]) / k
+			];
+		} else {
+			const k = Math.sqrt(1 + r[8] - r[0] - r[4]) * 2;
+			q = [
+				(r[6] + r[2]) / k,
+				(r[7] + r[5]) / k,
+				k / 4,
+				(r[1] - r[3]) / k
+			];
+		}
+		return {
+			q: norm(q),
+			p: [
+				m[12],
+				m[13],
+				m[14]
+			],
+			s
+		};
+	}
+	const t = n.translation ?? [
+		0,
+		0,
+		0
+	];
+	const r = n.rotation ?? [
+		0,
+		0,
+		0,
+		1
+	];
+	const s = n.scale ?? [
+		1,
+		1,
+		1
+	];
+	return {
+		q: norm([
+			r[0] ?? 0,
+			r[1] ?? 0,
+			r[2] ?? 0,
+			r[3] ?? 1
+		]),
+		p: [
+			t[0] ?? 0,
+			t[1] ?? 0,
+			t[2] ?? 0
+		],
+		s: [
+			s[0] ?? 1,
+			s[1] ?? 1,
+			s[2] ?? 1
+		]
+	};
+}
 // src/shared/marketplace.ts
 var MARKET_CATEGORIES = [
 	"Productivity",
@@ -5752,11 +6156,13 @@ var safePath = string().max(200).regex(/^[A-Za-z0-9][\w./-]*$/, "a relative path
 var catalogueItemSchema = object({
 	id: string().regex(/^[a-z0-9][a-z0-9-]{1,59}$/),
 	/** v0.26: voices and personalities (listed under `extras`, which older versions skip). */
+	/** v0.34: animations (also under `extras`). */
 	kind: _enum([
 		"skill",
 		"character",
 		"voice",
-		"personality"
+		"personality",
+		"animation"
 	]),
 	name: string().min(1).max(60),
 	version: string().max(20),
@@ -5764,7 +6170,7 @@ var catalogueItemSchema = object({
 	summary: string().max(160),
 	description: string().max(2e3).default(""),
 	category: _enum(MARKET_CATEGORIES).default("Other"),
-	/** The file to download (.alfieskill, .vrm, or a voice/personality .json), relative to the catalogue. */
+	/** The file to download (.alfieskill, .vrm, .vrma, or a voice/personality .json), relative to the catalogue. */
 	file: safePath,
 	sha256: string().regex(/^[a-f0-9]{64}$/),
 	size: number().int().positive().max(157286400),
@@ -5811,6 +6217,8 @@ function knownItems(list) {
 	}
 	return out;
 }
+/** Listed under `extras` in the catalogue, which versions of Alfie from before they existed skip. */
+var isExtraKind = (k) => k === "voice" || k === "personality" || k === "animation";
 /** submission.json, as it's written into the pull request (and read back by `catalogue add-submission`). */
 var submissionSchema = object({
 	format: literal("alfie-submission"),
@@ -5819,7 +6227,8 @@ var submissionSchema = object({
 		"skill",
 		"character",
 		"voice",
-		"personality"
+		"personality",
+		"animation"
 	]),
 	id: string().regex(/^[a-z0-9][a-z0-9-]{1,59}$/),
 	name: string().min(1).max(60),
@@ -6529,7 +6938,7 @@ function parsePack(kind, text) {
 * Skills run in the same sandbox as in Alfie (Node's permission model), so "run" and "test" behave like the
 * real thing. Needs Node 22.13 or newer.
 */
-var VERSION = "1.1.0";
+var VERSION = "1.2.0";
 var argv = process.argv.slice(2);
 var cmd = argv[0];
 /** Positional arguments (after the command) and --flag values. */
@@ -6799,7 +7208,7 @@ function readSubmission(folder) {
 	for (const f of [parsed.data.file, ...parsed.data.images]) if (!(0, node_fs.existsSync)((0, node_path.join)(folder, f))) fail(`${f} is missing from the submission.`);
 	return parsed.data;
 }
-/** Every listing (skills and characters, then voices and personalities). */
+/** Every listing (skills and characters, then voices, personalities and animations). */
 var allItems = (c) => [...c.items, ...c.extras];
 /**
 * Add or replace a listing. Voices and personalities go in `extras`, which versions of Alfie before 0.26 skip (their
@@ -6809,7 +7218,7 @@ function putItem(c, item) {
 	const was = allItems(c).some((x) => x.id === item.id);
 	c.items = c.items.filter((x) => x.id !== item.id);
 	c.extras = c.extras.filter((x) => x.id !== item.id);
-	if (item.kind === "voice" || item.kind === "personality") c.extras.push(item);
+	if (isExtraKind(item.kind)) c.extras.push(item);
 	else c.items.push(item);
 	return was;
 }
@@ -6902,6 +7311,41 @@ function catalogue(pos, flags) {
 					mature: flags.mature !== void 0
 				};
 				warn("Only list characters you made or may share: check the model's licence.");
+			} else if (file.toLowerCase().endsWith(".vrma")) {
+				let clip;
+				try {
+					clip = parseVrma(new Uint8Array(bytes));
+				} catch (err) {
+					return fail(err.message);
+				}
+				const name = flag("name") ?? fail("Animations need --name \"...\"");
+				const version = flag("version") ?? "1.0.0";
+				const id = flag("id") ?? slugify(name, "animation-");
+				const rel = `animations/${id}-${version}.vrma`;
+				(0, node_fs.mkdirSync)((0, node_path.join)(dir, "animations"), { recursive: true });
+				(0, node_fs.copyFileSync)(file, (0, node_path.join)(dir, rel));
+				item = {
+					id,
+					kind: "animation",
+					name,
+					version,
+					author: flag("author") ?? "",
+					summary,
+					description: flag("description") ?? "",
+					category,
+					file: rel,
+					sha256: sha(bytes),
+					size: bytes.length,
+					permissions: [],
+					signer: null,
+					licence: flag("licence"),
+					addedAt: (/* @__PURE__ */ new Date()).toISOString(),
+					gallery: [],
+					tags: [],
+					mature: false
+				};
+				console.log(`  ${clip.seconds.toFixed(1)} s, ${clip.rotations.size} body parts`);
+				warn("Only list animations you made or may share: many may be used but not passed on.");
 			} else if (file.toLowerCase().endsWith(".json")) {
 				const text = bytes.toString("utf8");
 				const kind = /"format"\s*:\s*"alfie-voice"/.test(text) ? "voice" : /"format"\s*:\s*"alfie-personality"/.test(text) ? "personality" : fail("That .json isn't an Alfie voice or personality.");
@@ -6937,7 +7381,7 @@ function catalogue(pos, flags) {
 					tags: [],
 					mature: false
 				};
-			} else return fail("Add a .alfieskill, a .vrm, or a voice/personality .json file.");
+			} else return fail("Add a .alfieskill, a .vrm, a .vrma, or a voice/personality .json file.");
 			const image = flag("image");
 			if (image) {
 				const img = (0, node_fs.readFileSync)(image);
@@ -6987,7 +7431,7 @@ function catalogue(pos, flags) {
 				(0, node_fs.writeFileSync)((0, node_path.join)(out, name), git("show", `FETCH_HEAD:${p}`));
 			}
 			const s = readSubmission(out);
-			console.log(`  ${s.kind === "skill" ? "Skill" : "Character"}: ${s.name} ${s.version}${s.author ? ` by ${s.author}` : ""} (id ${s.id}), from @${s.submittedBy}`);
+			console.log(`  ${s.kind[0].toUpperCase()}${s.kind.slice(1)}: ${s.name} ${s.version}${s.author ? ` by ${s.author}` : ""} (id ${s.id}), from @${s.submittedBy}`);
 			console.log(`  ${s.summary}`);
 			if (s.kind === "skill") {
 				const r = readSkillPackage((0, node_fs.readFileSync)((0, node_path.join)(out, s.file)));
@@ -6996,7 +7440,13 @@ function catalogue(pos, flags) {
 				if (r.signer !== s.signer) warn("The package's signer doesn't match the one in submission.json.");
 				const old = readCatalogue(dir).items.find((i) => i.id === s.id);
 				if (old && old.signer && old.signer !== r.signer) warn(`The listed version is signed by a different key (${old.signer}). This may not be the same maker.`);
-			} else console.log(`  Licence: ${s.licence ?? "(none)"}${s.mature ? " · mature content" : ""}`);
+			} else if (s.kind === "animation") try {
+				const clip = parseVrma(new Uint8Array((0, node_fs.readFileSync)((0, node_path.join)(out, s.file))));
+				console.log(`  ${clip.seconds.toFixed(1)} s, ${clip.rotations.size} body parts · licence: ${s.licence ?? "(none)"}`);
+			} catch (err) {
+				fail(err.message);
+			}
+			else console.log(`  Licence: ${s.licence ?? "(none)"}${s.mature ? " · mature content" : ""}`);
 			console.log(`  Pictures: ${s.images.length}`);
 			ok(`Saved to ${out}. Check it (skills: read the source and try it; characters: the licence and the model), then:\n  alfie-skill catalogue add-submission ${dir} ${out}`);
 			return;
@@ -7019,6 +7469,13 @@ function catalogue(pos, flags) {
 			} else if (s.kind === "character") {
 				if (bytes.subarray(0, 4).toString("latin1") !== "glTF") fail("The character file isn't a VRM (binary glTF).");
 				rel = `characters/${s.id}-${s.version}.vrm`;
+			} else if (s.kind === "animation") {
+				try {
+					parseVrma(new Uint8Array(bytes));
+				} catch (err) {
+					return fail(`The animation can't be read: ${err.message}`);
+				}
+				rel = `animations/${s.id}-${s.version}.vrma`;
 			} else {
 				try {
 					parsePack(s.kind, bytes.toString("utf8"));
