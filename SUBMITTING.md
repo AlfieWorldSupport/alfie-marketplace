@@ -51,6 +51,13 @@ behalf without asking, mines cryptocurrency, shows ads, or tries to get around A
 - Zip the `.vrm` and attach it (GitHub attachments are limited to 25 MB; for bigger files, give a download link).
 - A picture helps: a PNG or JPEG, ideally 16:9, at most 2 MB.
 
+## Accessories
+
+A **.glb** 3D model (everything inside one file, no compression, at most 15 MB and 60,000 triangles) worn on the head, face,
+neck, back, waist or hand. In Alfie (0.35 or later): **Marketplace → Upload → An accessory**, or **Share** in a character's
+wardrobe. Choose where it's worn; Alfie sizes it to each character, and the sliders beside the preview set how it sits to
+begin with. Only submit models you made, or whose licence lets you share the file.
+
 ## Animations
 
 A **.vrma** file (VRM animation), at most 10 MB and 2 minutes, for any character. In Alfie (0.34 or later): **Marketplace →

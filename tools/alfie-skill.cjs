@@ -5740,6 +5740,90 @@ function folderBytes(dir) {
 	}
 	return total;
 }
+// src/shared/accessories.ts
+/**
+* Accessories (v0.35): hats, glasses, scarves and so on that any character can wear. Each is a 3D model (.glb) for one
+* slot; a character wears at most one per slot, and the user can move, turn and resize it on each character.
+*/
+var SLOTS = [
+	"head",
+	"face",
+	"neck",
+	"back",
+	"waist",
+	"hand"
+];
+var isSlot = (v) => typeof v === "string" && SLOTS.includes(v);
+var DEFAULT_FIT = {
+	x: 0,
+	y: 0,
+	z: 0,
+	rx: 0,
+	ry: 0,
+	rz: 0,
+	size: 1
+};
+var FIT_LIMITS = {
+	move: 2,
+	turn: 180,
+	size: {
+		min: .2,
+		max: 3
+	}
+};
+/** A fit read from anywhere, made safe (missing or strange values become the default). */
+function cleanFit(v) {
+	const o = v && typeof v === "object" ? v : {};
+	const n = (k, lo, hi) => {
+		const x = o[k];
+		return typeof x === "number" && Number.isFinite(x) ? Math.round(Math.min(hi, Math.max(lo, x)) * 1e3) / 1e3 : DEFAULT_FIT[k];
+	};
+	const m = FIT_LIMITS.move;
+	const t = FIT_LIMITS.turn;
+	return {
+		x: n("x", -m, m),
+		y: n("y", -m, m),
+		z: n("z", -m, m),
+		rx: n("rx", -t, t),
+		ry: n("ry", -t, t),
+		rz: n("rz", -t, t),
+		size: n("size", FIT_LIMITS.size.min, FIT_LIMITS.size.max)
+	};
+}
+var MAX_ACCESSORY_BYTES = 15728640;
+var MAX_ACCESSORY_TRIANGLES = 6e4;
+/**
+* Check a .glb is something Alfie can put on a character: one self-contained file (nothing fetched from elsewhere), not
+* too heavy, and without features Alfie doesn't draw. Throws with a plain-words reason.
+*/
+function checkAccessory(bytes) {
+	if (bytes.length > 15728640) throw new Error(`That accessory is larger than ${MAX_ACCESSORY_BYTES / 1024 / 1024} MB.`);
+	const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+	if (bytes.length < 20 || view.getUint32(0, true) !== 1179937895) throw new Error("That isn’t a 3D model (.glb) file.");
+	const len = view.getUint32(12, true);
+	if (view.getUint32(16, true) !== 1313821514 || 20 + len > bytes.length) throw new Error("That 3D model is damaged.");
+	let g;
+	try {
+		g = JSON.parse(new TextDecoder().decode(bytes.subarray(20, 20 + len)));
+	} catch {
+		throw new Error("That 3D model is damaged.");
+	}
+	if (g.extensions?.VRMC_vrm || g.extensions?.VRM) throw new Error("That’s a whole character (VRM), not an accessory.");
+	for (const part of [...g.buffers ?? [], ...g.images ?? []]) if (part?.uri !== void 0) throw new Error("That model keeps parts of itself in other files. Export it as one .glb with everything inside.");
+	const needs = (g.extensionsRequired ?? []).filter((x) => !/^KHR_(materials_|texture_transform|mesh_quantization)/.test(String(x)));
+	if (needs.length) throw new Error(`That model needs features Alfie doesn’t have (${needs.slice(0, 3).join(", ")}). Export it without compression.`);
+	let triangles = 0;
+	for (const n of g.nodes ?? []) {
+		const mesh = typeof n?.mesh === "number" ? g.meshes?.[n.mesh] : void 0;
+		for (const p of mesh?.primitives ?? []) {
+			const a = g.accessors?.[p.indices ?? p.attributes?.POSITION ?? -1];
+			if ((p.mode ?? 4) === 4 && typeof a?.count === "number") triangles += Math.floor(a.count / 3);
+		}
+	}
+	if (!triangles) throw new Error("That model has nothing to show.");
+	if (triangles > 6e4) throw new Error(`That model is too detailed (${Math.round(triangles / 1e3)}k triangles; the limit is ${MAX_ACCESSORY_TRIANGLES / 1e3}k).`);
+	return { triangles };
+}
 // src/shared/vrma.ts
 /**
 * Reading VRM animations (.vrma: a binary glTF with the VRMC_vrm_animation extension). Plain data in, plain data out,
@@ -6162,15 +6246,27 @@ var catalogueItemSchema = object({
 		"character",
 		"voice",
 		"personality",
-		"animation"
+		"animation",
+		"accessory"
 	]),
+	/** Accessories (v0.35): where it's worn, and how its maker says it sits. */
+	slot: _enum(SLOTS).optional(),
+	fit: object({
+		x: number(),
+		y: number(),
+		z: number(),
+		rx: number(),
+		ry: number(),
+		rz: number(),
+		size: number()
+	}).transform(cleanFit).optional(),
 	name: string().min(1).max(60),
 	version: string().max(20),
 	author: string().max(80).default(""),
 	summary: string().max(160),
 	description: string().max(2e3).default(""),
 	category: _enum(MARKET_CATEGORIES).default("Other"),
-	/** The file to download (.alfieskill, .vrm, .vrma, or a voice/personality .json), relative to the catalogue. */
+	/** The file to download (.alfieskill, .vrm, .vrma, .glb, or a voice/personality .json), relative to the catalogue. */
 	file: safePath,
 	sha256: string().regex(/^[a-f0-9]{64}$/),
 	size: number().int().positive().max(157286400),
@@ -6218,7 +6314,7 @@ function knownItems(list) {
 	return out;
 }
 /** Listed under `extras` in the catalogue, which versions of Alfie from before they existed skip. */
-var isExtraKind = (k) => k === "voice" || k === "personality" || k === "animation";
+var isExtraKind = (k) => k === "voice" || k === "personality" || k === "animation" || k === "accessory";
 /** submission.json, as it's written into the pull request (and read back by `catalogue add-submission`). */
 var submissionSchema = object({
 	format: literal("alfie-submission"),
@@ -6228,7 +6324,8 @@ var submissionSchema = object({
 		"character",
 		"voice",
 		"personality",
-		"animation"
+		"animation",
+		"accessory"
 	]),
 	id: string().regex(/^[a-z0-9][a-z0-9-]{1,59}$/),
 	name: string().min(1).max(60),
@@ -6246,6 +6343,16 @@ var submissionSchema = object({
 	permissions: array(_enum(SKILL_PERMISSIONS)),
 	permissionsWhy: string().max(1e3).optional(),
 	signer: string().max(30).nullable(),
+	slot: _enum(SLOTS).optional(),
+	fit: object({
+		x: number(),
+		y: number(),
+		z: number(),
+		rx: number(),
+		ry: number(),
+		rz: number(),
+		size: number()
+	}).transform(cleanFit).optional(),
 	price: literal(0),
 	/** The item's file and its pictures (the first is the cover), relative to the submission folder. */
 	file: string().regex(/^[\w.-]+$/),
@@ -6938,7 +7045,7 @@ function parsePack(kind, text) {
 * Skills run in the same sandbox as in Alfie (Node's permission model), so "run" and "test" behave like the
 * real thing. Needs Node 22.13 or newer.
 */
-var VERSION = "1.2.0";
+var VERSION = "1.3.0";
 var argv = process.argv.slice(2);
 var cmd = argv[0];
 /** Positional arguments (after the command) and --flag values. */
@@ -7311,6 +7418,51 @@ function catalogue(pos, flags) {
 					mature: flags.mature !== void 0
 				};
 				warn("Only list characters you made or may share: check the model's licence.");
+			} else if (file.toLowerCase().endsWith(".glb")) {
+				let info;
+				try {
+					info = checkAccessory(new Uint8Array(bytes));
+				} catch (err) {
+					return fail(err.message);
+				}
+				const slot = flag("slot");
+				if (!isSlot(slot)) return fail(`Accessories need --slot (${SLOTS.join(", ")}).`);
+				const name = flag("name") ?? fail("Accessories need --name \"...\"");
+				const version = flag("version") ?? "1.0.0";
+				const id = flag("id") ?? slugify(name, "accessory-");
+				const rel = `accessories/${id}-${version}.glb`;
+				(0, node_fs.mkdirSync)((0, node_path.join)(dir, "accessories"), { recursive: true });
+				(0, node_fs.copyFileSync)(file, (0, node_path.join)(dir, rel));
+				let fit;
+				try {
+					fit = flag("fit") ? cleanFit(JSON.parse(flag("fit"))) : void 0;
+				} catch {
+					return fail("--fit must be JSON like {\"y\":-0.1,\"size\":1.2}");
+				}
+				item = {
+					id,
+					kind: "accessory",
+					name,
+					version,
+					author: flag("author") ?? "",
+					summary,
+					description: flag("description") ?? "",
+					category,
+					file: rel,
+					sha256: sha(bytes),
+					size: bytes.length,
+					permissions: [],
+					signer: null,
+					licence: flag("licence"),
+					addedAt: (/* @__PURE__ */ new Date()).toISOString(),
+					gallery: [],
+					tags: [],
+					mature: false,
+					slot,
+					...fit ? { fit } : {}
+				};
+				console.log(`  ${info.triangles} triangles, worn on: ${slot}`);
+				warn("Only list accessories you made or may share.");
 			} else if (file.toLowerCase().endsWith(".vrma")) {
 				let clip;
 				try {
@@ -7381,7 +7533,7 @@ function catalogue(pos, flags) {
 					tags: [],
 					mature: false
 				};
-			} else return fail("Add a .alfieskill, a .vrm, a .vrma, or a voice/personality .json file.");
+			} else return fail("Add a .alfieskill, a .vrm, a .vrma, a .glb, or a voice/personality .json file.");
 			const image = flag("image");
 			if (image) {
 				const img = (0, node_fs.readFileSync)(image);
@@ -7440,7 +7592,12 @@ function catalogue(pos, flags) {
 				if (r.signer !== s.signer) warn("The package's signer doesn't match the one in submission.json.");
 				const old = readCatalogue(dir).items.find((i) => i.id === s.id);
 				if (old && old.signer && old.signer !== r.signer) warn(`The listed version is signed by a different key (${old.signer}). This may not be the same maker.`);
-			} else if (s.kind === "animation") try {
+			} else if (s.kind === "accessory") try {
+				console.log(`  ${checkAccessory(new Uint8Array((0, node_fs.readFileSync)((0, node_path.join)(out, s.file)))).triangles} triangles, worn on: ${s.slot ?? "(no slot)"} · licence: ${s.licence ?? "(none)"}`);
+			} catch (err) {
+				fail(err.message);
+			}
+			else if (s.kind === "animation") try {
 				const clip = parseVrma(new Uint8Array((0, node_fs.readFileSync)((0, node_path.join)(out, s.file))));
 				console.log(`  ${clip.seconds.toFixed(1)} s, ${clip.rotations.size} body parts · licence: ${s.licence ?? "(none)"}`);
 			} catch (err) {
@@ -7469,6 +7626,14 @@ function catalogue(pos, flags) {
 			} else if (s.kind === "character") {
 				if (bytes.subarray(0, 4).toString("latin1") !== "glTF") fail("The character file isn't a VRM (binary glTF).");
 				rel = `characters/${s.id}-${s.version}.vrm`;
+			} else if (s.kind === "accessory") {
+				if (!s.slot) return fail("The submission does not say where the accessory is worn.");
+				try {
+					checkAccessory(new Uint8Array(bytes));
+				} catch (err) {
+					return fail(`The accessory can't be used: ${err.message}`);
+				}
+				rel = `accessories/${s.id}-${s.version}.glb`;
 			} else if (s.kind === "animation") {
 				try {
 					parseVrma(new Uint8Array(bytes));
@@ -7520,7 +7685,11 @@ function catalogue(pos, flags) {
 				mature: s.mature,
 				sourceUrl: s.sourceUrl,
 				supportUrl: s.supportUrl,
-				addedAt: (/* @__PURE__ */ new Date()).toISOString()
+				addedAt: (/* @__PURE__ */ new Date()).toISOString(),
+				...s.kind === "accessory" ? {
+					slot: s.slot,
+					fit: s.fit
+				} : {}
 			};
 			const was = putItem(c, item);
 			writeCatalogue(dir, c);
